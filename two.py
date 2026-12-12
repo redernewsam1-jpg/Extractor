@@ -3,8 +3,8 @@ import logging
 import os
 import re
 import time
-import uuid
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 import aiohttp
 from pyrogram import Client, filters
 from pyrogram.types import Message
@@ -31,13 +31,13 @@ async def prompt_user(bot: Client, message: Message, editable: Message, text: st
     """Helper wrapper to ask user input with built-in /cancel check."""
     cancel_notice = "\n\n<blockquote>❌ **Send `/cancel` at any time to abort this process.**</blockquote>"
     full_text = text + cancel_notice
-    
+
     response = await ask_user(bot, message, editable, full_text, user_id)
-    
+
     if response is None or response.strip().lower() == "/cancel":
         await editable.edit("**Process Cancelled by User ❌**")
         raise ProcessCancelledException("User requested cancellation.")
-    
+
     return response.strip()
 
 
@@ -45,7 +45,7 @@ async def update_status_card(editable: Message, task_name: str, current: int, to
     """Formats and updates a progress tracking message card."""
     percentage = (current / total * 100) if total > 0 else 0
     elapsed = time.time() - start_time
-    
+
     if current > 0 and total > 0:
         avg_time_per_unit = elapsed / current
         remaining_units = total - current
@@ -54,7 +54,6 @@ async def update_status_card(editable: Message, task_name: str, current: int, to
     else:
         eta_str = "Calculating..."
 
-    # Create a 10-block progress bar
     filled_blocks = int(percentage // 10)
     progress_bar = "▓" * filled_blocks + "░" * (10 - filled_blocks)
 
@@ -66,7 +65,7 @@ async def update_status_card(editable: Message, task_name: str, current: int, to
         f"⏳ **Time Left (ETA):** `{eta_str}`\n\n"
         f"<blockquote>❌ **Send `/cancel` to abort.**</blockquote>"
     )
-    
+
     try:
         await editable.edit(status_text)
     except Exception:
@@ -79,32 +78,60 @@ SEMAPHORE = asyncio.Semaphore(10)
 async def fetch_cpwp_signed_url(url_val: str, name: str, session: aiohttp.ClientSession, headers: Dict[str, str]) -> Optional[str]:
     async with SEMAPHORE:
         try:
-            async with session.get("https://api.classplusapp.com/cams/uploader/video/jw-signed-url", params={"url": url_val}, headers=headers) as resp:
+            async with session.get(
+                "https://api.classplusapp.com/cams/uploader/video/jw-signed-url",
+                params={"url": url_val},
+                headers=headers
+            ) as resp:
                 if resp.status == 200:
                     data = await resp.json()
-                    return data.get("url") or data.get("drmUrls", {}).get("manifestUrl")
+                    drm_urls = data.get("drmUrls") or {}
+                    return (
+                        data.get("url")
+                        or drm_urls.get("manifestUrl")
+                        or data.get("hlsUrl")
+                        or data.get("mpdUrl")
+                    )
         except Exception as e:
-            logging.error(f"Error fetching signed URL for {name}: {e}")
-        return None
+            logging.debug(f"Signed URL lookup failed for {name}: {e}")
+    return None
 
 
 async def process_cpwp_url(url_val: str, name: str, session: aiohttp.ClientSession, headers: Dict[str, str]) -> Optional[str]:
     try:
-        signed_url = await fetch_cpwp_signed_url(url_val, name, session, headers)
-        if not signed_url:
-            logging.warning(f"Failed to obtain signed URL for {name}: {url_val}")
+        if not url_val:
             return None
 
         if "testbook.com" in url_val or "classplusapp.com/drm" in url_val or "media-cdn.classplusapp.com/drm" in url_val:
             return f"{name}:{url_val}\n"
 
-        async with SEMAPHORE:
-            async with session.get(signed_url) as response:
-                response.raise_for_status()
-                return f"{name}:{signed_url}\n"
+        signed_url = await fetch_cpwp_signed_url(url_val, name, session, headers)
+        if signed_url:
+            return f"{name}:{signed_url}\n"
 
-    except Exception:
-        pass
+        # Fallback to direct URL if signing endpoint does not return a separate URL
+        if url_val.startswith(("http://", "https://")):
+            return f"{name}:{url_val}\n"
+    except Exception as e:
+        logging.debug(f"Error processing URL for {name}: {e}")
+    return None
+
+
+def _extract_direct_content_url(content: Dict[str, Any]) -> Optional[str]:
+    """Extract direct file/media URL from all possible Classplus content keys."""
+    for key in ("url", "fileUrl", "pdfUrl", "mediaUrl", "videoUrl", "streamUrl", "hlsUrl", "mpdUrl", "webUrl"):
+        val = content.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+
+    attachments = content.get("attachments")
+    if isinstance(attachments, list):
+        for att in attachments:
+            if isinstance(att, dict):
+                for key in ("url", "fileUrl", "pdfUrl", "mediaUrl"):
+                    val = att.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
     return None
 
 
@@ -132,21 +159,21 @@ async def get_cpwp_course_content(
     folder_tasks: List[Tuple[int, asyncio.Task[Tuple[List[str], int, int, int]]]] = []
 
     try:
-        content_api = f'https://api.classplusapp.com/v2/course/preview/content/list/{Batch_Token}'
-        params = {'folderId': folder_id, 'limit': limit}
+        content_api = f"https://api.classplusapp.com/v2/course/preview/content/list/{Batch_Token}"
+        params = {"folderId": folder_id, "limit": limit}
 
         async with SEMAPHORE:
             async with session.get(content_api, params=params, headers=headers) as res:
                 res.raise_for_status()
                 res_json = await res.json()
-                contents: List[Dict[str, Any]] = res_json.get('data', [])
+                contents: List[Dict[str, Any]] = res_json.get("data") or []
 
             progress_stats["total"] += len(contents)
 
             for content in contents:
                 progress_stats["processed"] += 1
-                current_item = content.get('name', 'Item')
-                
+                current_item = content.get("name", "Item")
+
                 if progress_stats["processed"] % 5 == 0 or progress_stats["processed"] == progress_stats["total"]:
                     await update_status_card(
                         editable=editable,
@@ -157,63 +184,96 @@ async def get_cpwp_course_content(
                         activity=f"Scanning: `{current_item[:30]}`"
                     )
 
-                if content.get('contentType') == 1:
+                if content.get("contentType") == 1:
                     folder_task = asyncio.create_task(
                         get_cpwp_course_content(
                             session, headers, Batch_Token, editable, start_time,
-                            folder_id=content['id'], retry_count=0, progress_stats=progress_stats
+                            folder_id=content["id"], retry_count=0, progress_stats=progress_stats
                         )
                     )
-                    folder_tasks.append((content['id'], folder_task))
-
+                    folder_tasks.append((content["id"], folder_task))
                 else:
-                    name: str = content.get('name', '')
-                    url_val: Optional[str] = content.get('url') or content.get('thumbnailUrl')
+                    name: str = (content.get("name") or "Untitled").replace("\n", " ").strip()
+                    direct_url = _extract_direct_content_url(content)
+                    thumb_url = content.get("thumbnailUrl")
+                    url_val: Optional[str] = direct_url or thumb_url
 
                     if not url_val:
-                        logging.warning(f"No URL found for content: {name}")
+                        # Locked items, tests, or quizzes in preview mode often have no public URL
+                        logging.debug(f"Skipping item without URL (locked/test): {name}")
                         continue
 
-                    if "media-cdn.classplusapp.com/tencent/" in url_val:
-                        url_val = url_val.rsplit('/', 1)[0] + "/master.m3u8"
-                    elif "media-cdn.classplusapp.com" in url_val and url_val.endswith('.jpg'):
-                        identifier = url_val.split('/')[-3]
-                        url_val = f'https://media-cdn.classplusapp.com/alisg-cdn-a.classplusapp.com/{identifier}/master.m3u8'
-                    elif "tencdn.classplusapp.com" in url_val and url_val.endswith('.jpg'):
-                        identifier = url_val.split('/')[-2]
-                        url_val = f'https://media-cdn.classplusapp.com/tencent/{identifier}/master.m3u8'
-                    elif "4b06bf8d61c41f8310af9b2624459378203740932b456b07fcf817b737fbae27" in url_val and url_val.endswith('.jpeg'):
-                        url_val = f'https://media-cdn.classplusapp.com/alisg-cdn-a.classplusapp.com/b08bad9ff8d969639b2e43d5769342cc62b510c4345d2f7f153bec53be84fe35/{url_val.split("/")[-1].split(".")[0]}/master.m3u8'
-                    elif "cpvideocdn.testbook.com" in url_val and url_val.endswith('.png'):
-                        match = re.search(r'/streams/([a-f0-9]{24})/', url_val)
-                        video_id = match.group(1) if match else url_val.split('/')[-2]
-                        url_val = f'https://cpvod.testbook.com/{video_id}/playlist.m3u8'
-                    elif "media-cdn.classplusapp.com/drm/" in url_val and url_val.endswith('.png'):
-                        video_id = url_val.split('/')[-3]
-                        url_val = f'https://media-cdn.classplusapp.com/drm/{video_id}/playlist.m3u8'
-                    elif "https://media-cdn.classplusapp.com" in url_val and ("cc/" in url_val or "lc/" in url_val or "uc/" in url_val or "dy/" in url_val) and url_val.endswith('.png'):
-                        url_val = url_val.replace('thumbnail.png', 'master.m3u8')
-                    elif "https://tb-video.classplusapp.com" in url_val and url_val.endswith('.jpg'):
-                        video_id = url_val.split('/')[-1].split('.')[0]
-                        url_val = f'https://tb-video.classplusapp.com/{video_id}/master.m3u8'
+                    url_val = url_val.strip()
+                    clean_path = url_val.split("?")[0].lower()
+                    is_video_from_thumb = False
 
-                    if url_val.endswith(("master.m3u8", "playlist.m3u8")) and url_val not in fetched_urls:
+                    if "media-cdn.classplusapp.com/tencent/" in url_val:
+                        url_val = url_val.rsplit("/", 1)[0] + "/master.m3u8"
+                        is_video_from_thumb = True
+                    elif "media-cdn.classplusapp.com" in url_val and clean_path.endswith(".jpg"):
+                        parts = url_val.split("/")
+                        if len(parts) >= 3:
+                            identifier = parts[-3]
+                            url_val = f"https://media-cdn.classplusapp.com/alisg-cdn-a.classplusapp.com/{identifier}/master.m3u8"
+                            is_video_from_thumb = True
+                    elif "tencdn.classplusapp.com" in url_val and clean_path.endswith(".jpg"):
+                        parts = url_val.split("/")
+                        if len(parts) >= 2:
+                            identifier = parts[-2]
+                            url_val = f"https://media-cdn.classplusapp.com/tencent/{identifier}/master.m3u8"
+                            is_video_from_thumb = True
+                    elif "4b06bf8d61c41f8310af9b2624459378203740932b456b07fcf817b737fbae27" in url_val and clean_path.endswith(".jpeg"):
+                        vid_slug = url_val.split("/")[-1].split(".")[0]
+                        url_val = f"https://media-cdn.classplusapp.com/alisg-cdn-a.classplusapp.com/b08bad9ff8d969639b2e43d5769342cc62b510c4345d2f7f153bec53be84fe35/{vid_slug}/master.m3u8"
+                        is_video_from_thumb = True
+                    elif "cpvideocdn.testbook.com" in url_val and clean_path.endswith(".png"):
+                        match = re.search(r"/streams/([a-f0-9]{24})/", url_val)
+                        video_id = match.group(1) if match else url_val.split("/")[-2]
+                        url_val = f"https://cpvod.testbook.com/{video_id}/playlist.m3u8"
+                        is_video_from_thumb = True
+                    elif "media-cdn.classplusapp.com/drm/" in url_val and clean_path.endswith(".png"):
+                        parts = url_val.split("/")
+                        if len(parts) >= 3:
+                            video_id = parts[-3]
+                            url_val = f"https://media-cdn.classplusapp.com/drm/{video_id}/playlist.m3u8"
+                            is_video_from_thumb = True
+                    elif (
+                        "https://media-cdn.classplusapp.com" in url_val
+                        and any(seg in url_val for seg in ("cc/", "lc/", "uc/", "dy/"))
+                        and clean_path.endswith(".png")
+                    ):
+                        url_val = url_val.replace("thumbnail.png", "master.m3u8")
+                        is_video_from_thumb = True
+                    elif "https://tb-video.classplusapp.com" in url_val and clean_path.endswith(".jpg"):
+                        video_id = url_val.split("/")[-1].split(".")[0]
+                        url_val = f"https://tb-video.classplusapp.com/{video_id}/master.m3u8"
+                        is_video_from_thumb = True
+
+                    clean_path = url_val.split("?")[0].lower()
+
+                    if clean_path.endswith(("master.m3u8", "playlist.m3u8", ".m3u8", ".mpd")) and url_val not in fetched_urls:
                         fetched_urls.add(url_val)
                         task = asyncio.create_task(process_cpwp_url(url_val, name, session, headers))
-                        content_tasks.append((content['id'], task))
-
+                        content_tasks.append((content.get("id", 0), task))
+                    elif ("youtube.com/" in url_val.lower() or "youtu.be/" in url_val.lower()) and url_val not in fetched_urls:
+                        fetched_urls.add(url_val)
+                        results.append(f"{name}:{url_val}\n")
+                        video_count += 1
                     else:
-                        url_val = content.get('url')
-                        if url_val:
-                            fetched_urls.add(url_val)
-                            results.append(f"{name}:{url_val}\n")
-                            if url_val.endswith('.pdf'):
+                        final_url = url_val if (direct_url or is_video_from_thumb) else direct_url
+                        if final_url and final_url not in fetched_urls:
+                            fetched_urls.add(final_url)
+                            results.append(f"{name}:{final_url}\n")
+                            final_clean = final_url.split("?")[0].lower()
+                            if final_clean.endswith(".pdf"):
                                 pdf_count += 1
+                            elif final_clean.endswith((".mp4", ".mkv", ".webm", ".m3u8")):
+                                video_count += 1
                             else:
                                 image_count += 1
 
     except Exception as e:
-        logging.exception(f"An unexpected error occurred: {e}")
+        logging.exception(f"Unexpected error scanning folder {folder_id}: {e}")
         if retry_count < MAX_RETRIES:
             logging.info(f"Retrying folder {folder_id} (Attempt {retry_count + 1}/{MAX_RETRIES})")
             await asyncio.sleep(2 ** retry_count)
@@ -227,7 +287,7 @@ async def get_cpwp_course_content(
 
     content_results = await asyncio.gather(*(task for _, task in content_tasks), return_exceptions=True)
 
-    for (f_id, _), result in zip(content_tasks, content_results):
+    for _, result in zip(content_tasks, content_results):
         if isinstance(result, Exception):
             logging.error(f"Task failed with exception: {result}")
         elif result:
@@ -250,32 +310,43 @@ async def get_cpwp_course_content(
     return results, video_count, pdf_count, image_count
 
 
+def _clean_org_code(raw_org: str) -> str:
+    """Extract clean org_code even if user pastes a full courses.store URL."""
+    val = raw_org.strip().lower()
+    if "courses.store" in val:
+        parsed = urlparse(val if val.startswith("http") else f"https://{val}")
+        host = parsed.netloc
+        if host.endswith(".courses.store"):
+            return host.split(".")[0]
+    return val.strip("/")
+
+
 async def process_cpwp(bot: Client, m: Message, user_id: int):
     headers = {
-        'accept-encoding': 'gzip',
-        'accept-language': 'EN',
-        'api-version': '35',
-        'app-version': '1.4.71.1',
-        'build-number': '35',
-        'connection': 'Keep-Alive',
-        'content-type': 'application/json',
-        'device-details': 'Xiaomi_Redmi 7_SDK-32',
-        'device-id': 'cc4473819ba3ee7f51f560f801574304',
-        'host': 'api.classplusapp.com',
-        'region': 'IN',
-        'user-agent': 'Mobile-Android',
-        'webengage-luid': '00000187-6fe4-5d41-a530-26186858be4c'
+        "accept-encoding": "gzip",
+        "accept-language": "EN",
+        "api-version": "35",
+        "app-version": "1.4.71.1",
+        "build-number": "35",
+        "connection": "Keep-Alive",
+        "content-type": "application/json",
+        "device-details": "Xiaomi_Redmi 7_SDK-32",
+        "device-id": "cc4473819ba3ee7f51f560f801574304",
+        "host": "api.classplusapp.com",
+        "region": "IN",
+        "user-agent": "Mobile-Android",
+        "webengage-luid": "00000187-6fe4-5d41-a530-26186858be4c"
     }
 
     connector = aiohttp.TCPConnector(limit=1000)
-    async with aiohttp.ClientSession(connector=connector) as session:
+    async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=60)) as session:
         editable = None
         file_path = None
         try:
             editable = await m.reply_text("**Processing Classplus request... ⏳**")
 
-            org_code = await prompt_user(bot, m, editable, "**Enter ORG Code Of Your Classplus App:**", user_id)
-            org_code = org_code.lower().strip()
+            org_input = await prompt_user(bot, m, editable, "**Enter ORG Code Of Your Classplus App:**", user_id)
+            org_code = _clean_org_code(org_input)
 
             raw_input = await prompt_user(bot, m, editable, "**Enter Access Token OR 10-digit Mobile Number:**", user_id)
             raw_input = raw_input.strip()
@@ -291,7 +362,7 @@ async def process_cpwp(bot: Client, m: Message, user_id: int):
                         return
 
                     org_data = await org_resp.json()
-                    org_id = org_data.get("data", {}).get("orgId") or org_data.get("data", {}).get("id")
+                    org_id = (org_data.get("data") or {}).get("orgId") or (org_data.get("data") or {}).get("id")
 
                 if not org_id:
                     await editable.edit("**Could not resolve Organization ID ❌**")
@@ -313,7 +384,7 @@ async def process_cpwp(bot: Client, m: Message, user_id: int):
                         return
 
                     otp_data = await otp_resp.json()
-                    session_id = otp_data.get("data", {}).get("sessionId")
+                    session_id = (otp_data.get("data") or {}).get("sessionId")
 
                 otp = await prompt_user(bot, m, editable, "**Enter OTP received on phone:**", user_id)
                 if not otp.isdigit():
@@ -336,9 +407,10 @@ async def process_cpwp(bot: Client, m: Message, user_id: int):
                         await editable.edit(f"**OTP Verification Failed ❌**\n`{err_msg}`")
                         return
 
+                    ver_data = ver_json.get("data") or {}
                     access_token = (
-                        ver_json.get("data", {}).get("token")
-                        or ver_json.get("data", {}).get("user", {}).get("token")
+                        ver_data.get("token")
+                        or (ver_data.get("user") or {}).get("token")
                         or ver_json.get("token")
                     )
 
@@ -346,24 +418,27 @@ async def process_cpwp(bot: Client, m: Message, user_id: int):
                     await editable.edit("**Failed to retrieve Access Token from Classplus ❌**")
                     return
 
-                await editable.edit(f"**Classplus Login Successful ✅**\n\n**Token:** `{access_token}`\n\n**Do not share this token with anyone save it anywhere in private.**")
+                await editable.edit(
+                    f"**Classplus Login Successful ✅**\n\n"
+                    f"**Token:** `{access_token}`\n\n"
+                    f"**Do not share this token with anyone save it anywhere in private.**"
+                )
                 editable = await m.reply_text("**Wait Processing Your Request....**")
             else:
                 access_token = raw_input
 
-            headers['x-access-token'] = access_token
+            headers["x-access-token"] = access_token
 
             hash_headers = {
-                'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
-                'Accept-Encoding': 'gzip, deflate, br, zstd',
-                'Accept-Language': 'en-US,en;q=0.9',
-                'Referer': f'https://{org_code}.courses.store/?mainCategory=0',
-                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36'
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Referer": f"https://{org_code}.courses.store/?mainCategory=0",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             }
 
             async with session.get(f"https://{org_code}.courses.store", headers=hash_headers) as response:
                 html_text = await response.text()
-                hash_match = re.search(r'["\']hash["\']\s*:\s*["\']([^"\']+)["\']', html_text)
+                hash_match = re.search(r'["\'](?:orgHash|hash)["\']\s*:\s*["\']([^"\']+)["\']', html_text)
 
                 if not hash_match:
                     await editable.edit("**No App Found In Org Code ❌**")
@@ -371,114 +446,154 @@ async def process_cpwp(bot: Client, m: Message, user_id: int):
 
                 token = hash_match.group(1)
 
-                async with session.get(f"https://api.classplusapp.com/v2/course/preview/similar/{token}?limit=20", headers=headers) as resp:
-                    if resp.status != 200:
+                courses: List[Dict[str, Any]] = []
+                seen_ids = set()
+
+                # Fetch purchased/enrolled courses if token is valid
+                try:
+                    async with session.get("https://api.classplusapp.com/v2/courses?tabCategoryId=1", headers=headers) as my_resp:
+                        if my_resp.status == 200:
+                            my_json = await my_resp.json()
+                            for c in (my_json.get("data") or {}).get("courses", []) or []:
+                                cid = c.get("id")
+                                if cid and cid not in seen_ids:
+                                    seen_ids.add(cid)
+                                    courses.append(c)
+                except Exception:
+                    pass
+
+                # Fetch store courses
+                async with session.get(f"https://api.classplusapp.com/v2/course/preview/similar/{token}?limit=50", headers=headers) as resp:
+                    if resp.status == 200:
+                        res_json = await resp.json()
+                        for c in (res_json.get("data") or {}).get("coursesData", []) or []:
+                            cid = c.get("id")
+                            if cid and cid not in seen_ids:
+                                seen_ids.add(cid)
+                                courses.append(c)
+                    elif not courses:
                         await editable.edit(f"**Error Fetching Courses:** `{await resp.text()}`")
                         return
 
-                    res_json = await resp.json()
-                    courses = res_json.get('data', {}).get('coursesData', [])
+                if not courses:
+                    await editable.edit("**Didn't Find Any Course ❌**")
+                    return
 
-                    if not courses:
-                        await editable.edit("**Didn't Find Any Course ❌**")
-                        return
+                text = "".join([
+                    f"<blockquote>**{cnt + 1}.** `\n{c.get('name', 'Course')} 💵₹{c.get('finalPrice', c.get('price', 0))}`</blockquote>\n"
+                    for cnt, c in enumerate(courses[:50])
+                ])
+                raw_text2 = await prompt_user(
+                    bot, m, editable,
+                    f"**Send index number of the Course Name**\n\n{text}\n**If Your Batch Not Listed Then Enter Your Batch Name**",
+                    user_id
+                )
 
-                    text = ''.join([f"<blockquote>**{cnt + 1}.** `\n{c['name']} 💵₹{c['finalPrice']}`</blockquote>\n" for cnt, c in enumerate(courses)])
-                    raw_text2 = await prompt_user(bot, m, editable, f"**Send index number of the Category Name**\n\n{text}\n**If Your Batch Not Listed Then Enter Your Batch Name**", user_id)
+                raw_text2 = raw_text2.strip()
+                if raw_text2.isdigit() and 1 <= int(raw_text2) <= len(courses[:50]):
+                    selected_course_index = int(raw_text2)
+                    course = courses[selected_course_index - 1]
+                else:
+                    search_url = f"https://api.classplusapp.com/v2/course/preview/similar/{token}?search={raw_text2}"
+                    async with session.get(search_url, headers=headers) as search_resp:
+                        if search_resp.status == 200:
+                            search_json = await search_resp.json()
+                            search_courses = (search_json.get("data") or {}).get("coursesData", [])
 
-                    raw_text2 = raw_text2.strip()
-                    if raw_text2.isdigit() and 1 <= int(raw_text2) <= len(courses):
-                        selected_course_index = int(raw_text2)
-                        course = courses[selected_course_index - 1]
-                    else:
-                        search_url = f"https://api.classplusapp.com/v2/course/preview/similar/{token}?search={raw_text2}"
-                        async with session.get(search_url, headers=headers) as search_resp:
-                            if search_resp.status == 200:
-                                search_json = await search_resp.json()
-                                search_courses = search_json.get("data", {}).get("coursesData", [])
-
-                                if not search_courses:
-                                    await editable.edit("**Didn't Find Any Course Matching The Search Term ❌**")
-                                    return
-
-                                text_search = ''.join([f"<blockquote>**{cnt + 1}.** `\n{c['name']} 💵₹{c['finalPrice']}`</blockquote>\n" for cnt, c in enumerate(search_courses)])
-                                raw_text3 = await prompt_user(bot, m, editable, f"**Send index number of the Batch to download.**\n\n{text_search}", user_id)
-
-                                raw_text3 = raw_text3.strip()
-                                if raw_text3.isdigit() and 1 <= int(raw_text3) <= len(search_courses):
-                                    selected_course_index = int(raw_text3)
-                                    course = search_courses[selected_course_index - 1]
-                                else:
-                                    await editable.edit("**Wrong Index Number ❌**")
-                                    return
-                            else:
-                                await editable.edit(f"**Error:** `{await search_resp.text()}`")
+                            if not search_courses:
+                                await editable.edit("**Didn't Find Any Course Matching The Search Term ❌**")
                                 return
 
-                    selected_batch_id = course['id']
-                    selected_batch_name = course['name']
-                    clean_batch_name = re.sub(r'[\\/*?:"<>|]', "-", selected_batch_name)
-                    file_path = f"{clean_batch_name}.txt"
+                            text_search = "".join([
+                                f"<blockquote>**{cnt + 1}.** `\n{c.get('name', 'Course')} 💵₹{c.get('finalPrice', c.get('price', 0))}`</blockquote>\n"
+                                for cnt, c in enumerate(search_courses)
+                            ])
+                            raw_text3 = await prompt_user(bot, m, editable, f"**Send index number of the Batch to download.**\n\n{text_search}", user_id)
 
-                    batch_headers = {
-                        'Accept': 'application/json, text/plain, */*',
-                        'region': 'IN',
-                        'accept-language': 'EN',
-                        'Api-Version': '22',
-                        'x-access-token': access_token,
-                        'tutorWebsiteDomain': f'https://{org_code}.courses.store'
-                    }
+                            raw_text3 = raw_text3.strip()
+                            if raw_text3.isdigit() and 1 <= int(raw_text3) <= len(search_courses):
+                                selected_course_index = int(raw_text3)
+                                course = search_courses[selected_course_index - 1]
+                            else:
+                                await editable.edit("**Wrong Index Number ❌**")
+                                return
+                        else:
+                            await editable.edit(f"**Error:** `{await search_resp.text()}`")
+                            return
 
-                    params = {'courseId': f'{selected_batch_id}'}
+                selected_batch_id = course["id"]
+                selected_batch_name = course.get("name", "Batch")
+                clean_batch_name = re.sub(r'[\\/*?:"<>|]', "-", selected_batch_name)[:180].strip() or "Batch"
+                file_path = f"{user_id}_{clean_batch_name}.txt"
 
-                    async with session.get("https://api.classplusapp.com/v2/course/preview/org/info", params=params, headers=batch_headers) as info_resp:
-                        if info_resp.status == 200:
-                            res_info = await info_resp.json()
-                            Batch_Token = res_info['data']['hash']
-                            App_Name = res_info['data']['name']
+                batch_headers = {
+                    "Accept": "application/json, text/plain, */*",
+                    "region": "IN",
+                    "accept-language": "EN",
+                    "Api-Version": "22",
+                    "x-access-token": access_token,
+                    "tutorWebsiteDomain": f"https://{org_code}.courses.store"
+                }
 
-                            start_time = time.time()
+                params = {"courseId": f"{selected_batch_id}"}
+
+                async with session.get("https://api.classplusapp.com/v2/course/preview/org/info", params=params, headers=batch_headers) as info_resp:
+                    if info_resp.status == 200:
+                        res_info = await info_resp.json()
+                        info_data = res_info.get("data") or {}
+                        Batch_Token = info_data.get("hash")
+                        App_Name = info_data.get("name", org_code)
+
+                        if not Batch_Token:
+                            await editable.edit("**Could not retrieve Batch Token ❌**")
+                            return
+
+                        start_time = time.time()
+                        await update_status_card(
+                            editable=editable,
+                            task_name=f"Extracting: {selected_batch_name}",
+                            current=0,
+                            total=100,
+                            start_time=start_time,
+                            activity="Initializing content crawler..."
+                        )
+
+                        course_content, video_count, pdf_count, image_count = await get_cpwp_course_content(
+                            session, headers, Batch_Token, editable, start_time
+                        )
+
+                        if course_content:
                             await update_status_card(
                                 editable=editable,
                                 task_name=f"Extracting: {selected_batch_name}",
-                                current=0,
+                                current=100,
                                 total=100,
                                 start_time=start_time,
-                                activity="Initializing content crawler..."
+                                activity="Saving content links to file..."
                             )
 
-                            course_content, video_count, pdf_count, image_count = await get_cpwp_course_content(
-                                session, headers, Batch_Token, editable, start_time
-                            )
+                            with open(file_path, "w", encoding="utf-8") as f:
+                                f.write("".join(course_content))
 
-                            if course_content:
-                                await update_status_card(
-                                    editable=editable,
-                                    task_name=f"Extracting: {selected_batch_name}",
-                                    current=100,
-                                    total=100,
-                                    start_time=start_time,
-                                    activity="Saving content links to file..."
-                                )
-
-                                with open(file_path, 'w', encoding='utf-8') as f:
-                                    f.write(''.join(course_content))
-
+                            if os.path.exists(file_path) and os.path.getsize(file_path) > 0:
                                 formatted_time = format_time(time.time() - start_time)
-
                                 await editable.delete()
 
-                                caption = f"**App Name : ```\n{App_Name}({org_code})```\nBatch Name : ```\n{selected_batch_name}``````\n🎬 : {video_count} | 📁 : {pdf_count} | 🖼  : {image_count}``````\nTime Taken : {formatted_time}```**"
+                                caption = (
+                                    f"**App Name : ```\n{App_Name}({org_code})```\n"
+                                    f"Batch Name : ```\n{selected_batch_name}```"
+                                    f"```\n🎬 : {video_count} | 📁 : {pdf_count} | 🖼  : {image_count}```"
+                                    f"```\nTime Taken : {formatted_time}```**"
+                                )
 
-                                with open(file_path, 'rb') as f:
+                                with open(file_path, "rb") as f:
                                     await m.reply_document(document=f, caption=caption, file_name=f"{clean_batch_name}.txt")
-
-                                if os.path.exists(file_path):
-                                    os.remove(file_path)
                             else:
-                                await editable.edit("**Didn't Find Any Content In The Course ❌**")
+                                await editable.edit("**Extraction completed, but no valid links were saved (0 Bytes) ❌**")
                         else:
-                            await editable.edit(f"**Error:** `{await info_resp.text()}`")
+                            await editable.edit("**Didn't Find Any Content In The Course ❌**")
+                    else:
+                        await editable.edit(f"**Error:** `{await info_resp.text()}`")
 
         except ProcessCancelledException:
             pass
@@ -499,7 +614,7 @@ def register_cpwp_handlers(bot: Client):
     async def cpwp_callback(client: Client, callback_query):
         user_id = callback_query.from_user.id
         await callback_query.answer()
-      #  if not is_authorized(user_id):
-      #      await client.send_message(callback_query.message.chat.id, "**You Are Not Subscribed To This Bot.\nContact Owner.**")
-      #      return
+        # if not is_authorized(user_id):
+        #     await client.send_message(callback_query.message.chat.id, "**You Are Not Subscribed To This Bot.\nContact Owner.**")
+        #     return
         asyncio.create_task(process_cpwp(client, callback_query.message, user_id))
