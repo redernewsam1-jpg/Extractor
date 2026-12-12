@@ -6,6 +6,7 @@ import os
 import re
 import time
 from typing import Any, Dict, List, Optional
+from urllib.parse import urlparse
 import aiohttp
 from pyrogram import Client, filters
 from pyrogram.types import Message
@@ -16,10 +17,50 @@ from helpers import appx_decrypt, ask_user, is_authorized
 # Throttle API requests to prevent Appx rate-limiting / silent HTTP failures
 SEMAPHORE = asyncio.Semaphore(15)
 
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
 
 class ProcessCancelledException(Exception):
     """Custom exception raised when a process is cancelled by the user."""
     pass
+
+
+def sanitize_url(raw_url: str) -> str:
+    """Clean Markdown links, brackets, and stray characters so yarl/aiohttp never fails."""
+    if not raw_url:
+        return ""
+    cleaned = str(raw_url).strip()
+
+    # Extract actual URL if wrapped in Markdown [text](url)
+    md_match = re.search(r'\]\((https?://[^\s\)]+)\)', cleaned)
+    if md_match:
+        cleaned = md_match.group(1)
+    else:
+        url_match = re.search(r'https?://[^\s\]\)>"\']+', cleaned)
+        if url_match:
+            cleaned = url_match.group(0)
+
+    # Remove stray square brackets that trigger yarl Invalid IPv6 URL error
+    cleaned = cleaned.replace("[", "").replace("]", "").strip().rstrip("/")
+
+    if cleaned and not cleaned.startswith(("http://", "https://")):
+        if cleaned.startswith("//"):
+            cleaned = f"https:{cleaned}"
+        elif "." in cleaned and " " not in cleaned:
+            cleaned = f"https://{cleaned}"
+
+    return cleaned
+
+
+def is_valid_http_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        return parsed.scheme in ("http", "https") and bool(parsed.netloc) and "[" not in parsed.netloc
+    except Exception:
+        return False
 
 
 def format_time(seconds: float) -> str:
@@ -36,13 +77,13 @@ async def prompt_user(bot: Client, message: Message, editable: Message, text: st
     """Helper wrapper to ask user input with built-in /cancel check."""
     cancel_notice = "\n\n<blockquote>❌ **Send `/cancel` at any time to abort this process.**</blockquote>"
     full_text = text + cancel_notice
-    
+
     response = await ask_user(bot, message, editable, full_text, user_id)
-    
+
     if response is None or response.strip().lower() == "/cancel":
         await editable.edit("**Process Cancelled by User ❌**")
         raise ProcessCancelledException("User requested cancellation.")
-    
+
     return response.strip()
 
 
@@ -50,7 +91,7 @@ async def update_status_card(editable: Message, task_name: str, current: int, to
     """Formats and updates a progress tracking message card."""
     percentage = (current / total * 100) if total > 0 else 0
     elapsed = time.time() - start_time
-    
+
     if current > 0 and total > 0:
         avg_time_per_unit = elapsed / current
         remaining_units = total - current
@@ -70,7 +111,7 @@ async def update_status_card(editable: Message, task_name: str, current: int, to
         f"⏳ **Time Left (ETA):** `{eta_str}`\n\n"
         f"<blockquote>❌ **Send `/cancel` to abort.**</blockquote>"
     )
-    
+
     try:
         await editable.edit(status_text)
     except Exception:
@@ -78,14 +119,23 @@ async def update_status_card(editable: Message, task_name: str, current: int, to
 
 
 async def fetch_appx_html_to_json(session: aiohttp.ClientSession, url: str, headers: Dict = None, data: Any = None) -> Any:
+    clean_url = sanitize_url(url)
+    if not is_valid_http_url(clean_url):
+        logging.error(f"Appx Invalid URL skipped: {url}")
+        return None
+
+    req_headers = {"User-Agent": DEFAULT_USER_AGENT}
+    if headers:
+        req_headers.update(headers)
+
     async with SEMAPHORE:
         for attempt in range(3):
             try:
                 if data:
-                    async with session.post(url, headers=headers, data=data) as response:
+                    async with session.post(clean_url, headers=req_headers, data=data) as response:
                         text = await response.text()
                 else:
-                    async with session.get(url, headers=headers) as response:
+                    async with session.get(clean_url, headers=req_headers) as response:
                         text = await response.text()
 
                 try:
@@ -111,9 +161,9 @@ async def fetch_appx_html_to_json(session: aiohttp.ClientSession, url: str, head
                         if json_end != -1:
                             return json.loads(json_str[:json_end])
             except aiohttp.ClientError as e:
-                logging.error(f"Appx Attempt {attempt + 1} failed for {url}: {e}")
+                logging.error(f"Appx Attempt {attempt + 1} failed for {clean_url}: {e}")
             except Exception as e:
-                logging.exception(f"Appx Unexpected error for {url}: {e}")
+                logging.exception(f"Appx Unexpected error for {clean_url}: {e}")
             if attempt < 2:
                 await asyncio.sleep(1.5 ** attempt)
         return None
@@ -135,7 +185,7 @@ def extract_user_id_from_jwt(token: str) -> str:
 def find_appx_matching_apis(search_api: List[str], appxapis_file="threeapis.json") -> List[Dict]:
     matched_apis = []
     try:
-        with open(appxapis_file, 'r') as f:
+        with open(appxapis_file, 'r', encoding='utf-8') as f:
             api_data = json.load(f)
     except (FileNotFoundError, json.JSONDecodeError) as e:
         logging.error(f"Error reading appxapis file: {e}")
@@ -144,32 +194,37 @@ def find_appx_matching_apis(search_api: List[str], appxapis_file="threeapis.json
     for item in api_data:
         for term in search_api:
             term = term.strip().lower()
-            if term in item["name"].lower() or term in item["api"].lower():
+            if term and (term in item.get("name", "").lower() or term in item.get("api", "").lower()):
                 matched_apis.append(item)
 
     unique_apis = []
     seen_apis = set()
     for item in matched_apis:
-        if item["api"] not in seen_apis:
-            unique_apis.append(item)
-            seen_apis.add(item["api"])
+        cleaned_item_api = sanitize_url(item.get("api", ""))
+        if cleaned_item_api and cleaned_item_api not in seen_apis:
+            item_copy = {**item, "api": cleaned_item_api}
+            unique_apis.append(item_copy)
+            seen_apis.add(cleaned_item_api)
 
     return unique_apis
 
 
 async def resolve_api_and_app_name(bot: Client, m: Message, editable: Message, raw_input_text: str, user_id: int):
     raw_input_text = raw_input_text.strip()
-    
-    if raw_input_text.startswith(("http://", "https://")):
-        clean_url = raw_input_text.replace("https://", "").replace("http://", "").rstrip("/")
-        api_url = f"https://{clean_url}"
-        return api_url, api_url
+
+    # Check if user entered a direct URL (including Markdown-wrapped URLs or bare domains)
+    if "http://" in raw_input_text.lower() or "https://" in raw_input_text.lower() or ("." in raw_input_text and " " not in raw_input_text):
+        api_url = sanitize_url(raw_input_text)
+        if is_valid_http_url(api_url):
+            return api_url, api_url
+        await editable.edit("**Invalid API URL format! Please enter a valid URL or App Name. ❌**")
+        return None, None
 
     search_terms = [term.strip() for term in raw_input_text.split()]
     matches = find_appx_matching_apis(search_terms)
 
     if not matches:
-        await editable.edit("**No matches found! Enter Correct App Starting Word ❌**")
+        await editable.edit("**No matches found! Enter Correct App Starting Word or Direct API URL ❌**")
         return None, None
 
     text = ""
@@ -180,7 +235,7 @@ async def resolve_api_and_app_name(bot: Client, m: Message, editable: Message, r
 
     if selection_text.isdigit() and 1 <= int(selection_text) <= len(matches):
         selected_item = matches[int(selection_text) - 1]
-        return selected_item['api'], selected_item['name']
+        return sanitize_url(selected_item['api']), selected_item['name']
     else:
         await editable.edit("**Error: Wrong Index Number ❌**")
         return None, None
@@ -202,7 +257,8 @@ async def login_appx_user(session: aiohttp.ClientSession, bot: Client, m: Messag
         "Client-Service": "Appx",
         "Auth-Key": "appxapi",
         "source": "website",
-        "Content-Type": "application/x-www-form-urlencoded"
+        "Content-Type": "application/x-www-form-urlencoded",
+        "User-Agent": DEFAULT_USER_AGENT,
     }
 
     login_url = f"{api}/post/userlogin"
@@ -213,7 +269,7 @@ async def login_appx_user(session: aiohttp.ClientSession, bot: Client, m: Messag
 
     res = await fetch_appx_html_to_json(session, login_url, headers=headers, data=login_data)
 
-    if not res or res.get("status") != 200 or not res.get("data"):
+    if not res or str(res.get("status")) != "200" or not res.get("data"):
         msg = res.get("message", "Invalid credentials or login API endpoint mismatch.") if res else "No response from server."
         await editable.edit(f"**Login Failed! ❌**\n`Reason: {msg}`")
         return None, None, None
@@ -225,7 +281,6 @@ async def login_appx_user(session: aiohttp.ClientSession, bot: Client, m: Messag
         await editable.edit("**Login successful, but token could not be found in response! ❌**")
         return None, None, None
 
-    # Send token directly to user
     token_msg = (
         f"🔑 **Appx Token Generated Successfully!**\n\n"
         f"**App Name:** `{app_name}`\n"
@@ -241,16 +296,17 @@ async def login_appx_user(session: aiohttp.ClientSession, bot: Client, m: Messag
 async def fetch_appx_video_id_details_v2(session: aiohttp.ClientSession, api: str, selected_batch_id: str, video_id: str, ytFlag: str, headers: Dict, folder_wise_course: Any, user_id: int) -> List[str]:
     try:
         headers_noauth = {k: v for k, v in headers.items() if k.lower() not in ('authorization', 'user-id')}
-        
+        headers_noauth["User-ID"] = "0"
+
         res = await fetch_appx_html_to_json(session, f"{api}/get/fetchVideoDetailsById?course_id={selected_batch_id}&folder_wise_course={folder_wise_course}&ytflag={ytFlag}&video_id={video_id}", headers)
-        if not res or res.get('status') != 200:
+        if not res or str(res.get('status')) != "200":
             res = await fetch_appx_html_to_json(session, f"{api}/get/fetchVideoDetailsById?course_id={selected_batch_id}&folder_wise_course={folder_wise_course}&ytflag={ytFlag}&video_id={video_id}", headers_noauth)
 
         output = []
-        if res and res.get('data'):
+        if res and isinstance(res.get('data'), dict):
             data = res.get('data')
             Title = data.get("Title", f"Video {video_id}")
-            
+
             direct_video_url = (
                 data.get('video_url') or data.get('videoUrl') or data.get('hls_url')
                 or data.get('hlsUrl') or data.get('stream_url') or data.get('streamUrl')
@@ -260,23 +316,25 @@ async def fetch_appx_video_id_details_v2(session: aiohttp.ClientSession, api: st
                 or data.get('source_url') or data.get('sourceUrl') or data.get('path')
                 or data.get('link') or data.get('src') or data.get('video_link') or data.get('videoLink') or ""
             )
-            
+
             if direct_video_url:
                 output.append(f"{Title}:{direct_video_url}\n")
             else:
                 res_drm = await fetch_appx_html_to_json(session, f"{api}/get/get_mpd_drm_links?videoid={video_id}&folder_wise_course={folder_wise_course}", headers)
-                if not res_drm or res_drm.get('status') != 200:
+                if not res_drm or str(res_drm.get('status')) != "200":
                     res_drm = await fetch_appx_html_to_json(session, f"{api}/get/get_mpd_drm_links?videoid={video_id}&folder_wise_course={folder_wise_course}", headers_noauth)
-                
+
                 if res_drm:
                     drm_data = res_drm.get('data', [])
                     if drm_data and isinstance(drm_data, list) and len(drm_data) > 0:
                         path = appx_decrypt(drm_data[0].get("path", "")) if drm_data[0].get("path") else None
                         if path:
                             output.append(f"{Title}:{path}\n")
-                    
+
                     if not output and drm_data and isinstance(drm_data, list):
                         for item in drm_data:
+                            if not isinstance(item, dict):
+                                continue
                             for field in ['path', 'url', 'videoUrl', 'hlsUrl', 'mpdUrl', 'streamUrl', 'mediaUrl', 'downloadUrl', 'fileUrl', 'link', 'src']:
                                 val = item.get(field)
                                 if val:
@@ -288,12 +346,11 @@ async def fetch_appx_video_id_details_v2(session: aiohttp.ClientSession, api: st
                                             output.append(f"{Title}:{decrypted}\n")
                                             break
                                     except Exception:
-                                        if val.startswith('http') or val.startswith('//'):
-                                            if val.startswith('//'):
-                                                val = f"https:{val}"
+                                        if str(val).startswith('http') or str(val).startswith('//'):
+                                            val = f"https:{val}" if str(val).startswith('//') else str(val)
                                             output.append(f"{Title}:{val}\n")
                                             break
-            
+
             pdf_link = appx_decrypt(data.get("pdf_link", "")) if data.get("pdf_link", "") and appx_decrypt(data.get("pdf_link", "")).endswith(".pdf") else None
             if pdf_link:
                 if str(data.get("is_pdf_encrypted", 0)) == "1":
@@ -318,7 +375,7 @@ async def fetch_appx_folder_contents_v2(session: aiohttp.ClientSession, api: str
     try:
         res = await fetch_appx_html_to_json(session, f"{api}/get/folder_contentsv2?course_id={selected_batch_id}&parent_id={folder_id}", headers)
         tasks, output = [], []
-        if res and "data" in res:
+        if res and isinstance(res.get("data"), list):
             for item in res["data"]:
                 video_id = item.get("id")
                 ytFlag = item.get("ytFlag")
@@ -342,9 +399,10 @@ async def fetch_appx_folder_contents_v2(session: aiohttp.ClientSession, api: str
 async def fetch_appx_video_id_details_v3(session: aiohttp.ClientSession, api: str, selected_batch_id: str, video_id: str, ytFlag: str, headers: Dict, user_id: int) -> List[str]:
     try:
         headers_noauth = {k: v for k, v in headers.items() if k.lower() not in ('authorization', 'user-id')}
+        headers_noauth["User-ID"] = "0"
+
         res = await fetch_appx_html_to_json(session, f"{api}/get/fetchVideoDetailsById?course_id={selected_batch_id}&folder_wise_course=0&ytflag={ytFlag}&video_id={video_id}", headers)
-        
-        if not res or res.get('status') != 200:
+        if not res or str(res.get('status')) != "200":
             res = await fetch_appx_html_to_json(session, f"{api}/get/fetchVideoDetailsById?course_id={selected_batch_id}&folder_wise_course=0&ytflag={ytFlag}&video_id={video_id}", headers_noauth)
 
         output = []
@@ -361,7 +419,7 @@ async def fetch_appx_video_id_details_v3(session: aiohttp.ClientSession, api: st
                 or data.get('link') or data.get('src') or data.get('video_link')
                 or data.get('videoLink') or ""
             )
-            
+
             direct_video_url = None
             if raw_video_url:
                 try:
@@ -369,16 +427,17 @@ async def fetch_appx_video_id_details_v3(session: aiohttp.ClientSession, api: st
                     if decrypted_url and (decrypted_url.startswith("http://") or decrypted_url.startswith("https://") or decrypted_url.startswith("//")):
                         direct_video_url = f"https:{decrypted_url}" if decrypted_url.startswith("//") else decrypted_url
                 except Exception:
-                    if str(raw_video_url).startswith("http://") or str(raw_video_url).startswith("https://"):
-                        direct_video_url = str(raw_video_url)
+                    pass
+                if not direct_video_url and (str(raw_video_url).startswith("http://") or str(raw_video_url).startswith("https://")):
+                    direct_video_url = str(raw_video_url)
 
             if direct_video_url:
                 output.append(f"{Title}:{direct_video_url}\n")
             else:
                 res_drm = await fetch_appx_html_to_json(session, f"{api}/get/get_mpd_drm_links?folder_wise_course=0&videoid={video_id}", headers)
-                if not res_drm or res_drm.get('status') != 200:
+                if not res_drm or str(res_drm.get('status')) != "200":
                     res_drm = await fetch_appx_html_to_json(session, f"{api}/get/get_mpd_drm_links?folder_wise_course=0&videoid={video_id}", headers_noauth)
-                
+
                 drm_data = res_drm.get('data', []) if res_drm else []
                 if drm_data and isinstance(drm_data, list):
                     for item in drm_data:
@@ -403,7 +462,7 @@ async def fetch_appx_video_id_details_v3(session: aiohttp.ClientSession, api: st
                                         break
                         if output:
                             break
-            
+
             pdf_link = appx_decrypt(data.get("pdf_link", "")) if data.get("pdf_link") else None
             if pdf_link and pdf_link.endswith(".pdf"):
                 if str(data.get("is_pdf_encrypted", 0)) == "1":
@@ -428,16 +487,16 @@ async def fetch_appx_video_id_details_v3(session: aiohttp.ClientSession, api: st
 async def process_folder_wise_course_0(session: aiohttp.ClientSession, api: str, selected_batch_id: str, headers: Dict, user_id: int) -> List[str]:
     res = await fetch_appx_html_to_json(session, f"{api}/get/allsubjectfrmlivecourseclass?courseid={selected_batch_id}&start=-1", headers)
     all_outputs, tasks = [], []
-    
-    if res and "data" in res:
+
+    if res and isinstance(res.get("data"), list):
         for subject in res["data"]:
             subjectid = subject.get("subjectid")
             res2 = await fetch_appx_html_to_json(session, f"{api}/get/alltopicfrmlivecourseclass?courseid={selected_batch_id}&subjectid={subjectid}&start=-1", headers)
-            if res2 and "data" in res2:
+            if res2 and isinstance(res2.get("data"), list):
                 for topic in res2["data"]:
                     topicid = topic.get("topicid")
                     res3 = await fetch_appx_html_to_json(session, f"{api}/get/livecourseclassbycoursesubtopconceptapiv3?topicid={topicid}&start=-1&courseid={selected_batch_id}&subjectid={subjectid}", headers)
-                    if res3 and "data" in res3:
+                    if res3 and isinstance(res3.get("data"), list):
                         for item in res3["data"]:
                             Title = item.get("Title")
                             video_id = item.get("id")
@@ -451,7 +510,7 @@ async def process_folder_wise_course_0(session: aiohttp.ClientSession, api: str,
                                         all_outputs.append(f"{Title}:{pdf_link}*{key}\n" if key else f"{Title}:{pdf_link}\n")
                                     else:
                                         all_outputs.append(f"{Title}:{pdf_link}\n")
-                                        
+
                                 pdf_link2 = appx_decrypt(item.get("pdf_link2", "")) if item.get("pdf_link2", "") and appx_decrypt(item.get("pdf_link2", "")).endswith(".pdf") else None
                                 if pdf_link2:
                                     if str(item.get("is_pdf2_encrypted")) == "1":
@@ -464,7 +523,7 @@ async def process_folder_wise_course_0(session: aiohttp.ClientSession, api: str,
                                 thumbnail = item.get("thumbnail")
                                 if thumbnail:
                                     all_outputs.append(f"{Title}:{thumbnail}\n")
-                                    
+
                             elif item.get("material_type") == "VIDEO":
                                 direct_video_url = (
                                     item.get('video_url') or item.get('videoUrl') or item.get('hls_url')
@@ -477,16 +536,16 @@ async def process_folder_wise_course_0(session: aiohttp.ClientSession, api: str,
                                 )
                                 if not direct_video_url:
                                     direct_video_url = (
-                                        appx_decrypt(item.get("pdf_link", "")) if item.get("pdf_link") and not appx_decrypt(item.get("pdf_link", "")).endswith(".pdf") else None
-                                        or appx_decrypt(item.get("pdf_link2", "")) if item.get("pdf_link2") and not appx_decrypt(item.get("pdf_link2", "")).endswith(".pdf") else None
-                                        or appx_decrypt(item.get("file_link", "")) if item.get("file_link") else None
+                                        (appx_decrypt(item.get("pdf_link", "")) if item.get("pdf_link") and not appx_decrypt(item.get("pdf_link", "")).endswith(".pdf") else None)
+                                        or (appx_decrypt(item.get("pdf_link2", "")) if item.get("pdf_link2") and not appx_decrypt(item.get("pdf_link2", "")).endswith(".pdf") else None)
+                                        or (appx_decrypt(item.get("file_link", "")) if item.get("file_link") else None)
                                     )
-                                
+
                                 if direct_video_url:
-                                    if direct_video_url.startswith("http"):
+                                    if str(direct_video_url).startswith("http"):
                                         all_outputs.append(f"{Title}:{direct_video_url}\n")
-                                    elif '/' in direct_video_url:
-                                        constructed = f"{api.rstrip('/')}/{direct_video_url.lstrip('/')}"
+                                    elif '/' in str(direct_video_url):
+                                        constructed = f"{api.rstrip('/')}/{str(direct_video_url).lstrip('/')}"
                                         all_outputs.append(f"{Title}:{constructed}\n")
                                 else:
                                     if selected_batch_id is not None and video_id is not None and ytFlag is not None:
@@ -503,13 +562,13 @@ async def process_folder_wise_course_0(session: aiohttp.ClientSession, api: str,
 async def process_folder_wise_course_1(session: aiohttp.ClientSession, api: str, selected_batch_id: str, headers: Dict, user_id: int) -> List[str]:
     res = await fetch_appx_html_to_json(session, f"{api}/get/folder_contentsv2?course_id={selected_batch_id}&parent_id=-1", headers)
     all_outputs, tasks = [], []
-    
-    if res and "data" in res:
+
+    if res and isinstance(res.get("data"), list):
         for item in res["data"]:
             Title = item.get("Title")
             video_id = item.get("id")
             ytFlag = item.get("ytFlag")
-            
+
             if item.get("material_type") in ("PDF", "TEST"):
                 pdf_link = appx_decrypt(item.get("pdf_link", "")) if item.get("pdf_link", "") and appx_decrypt(item.get("pdf_link", "")).endswith(".pdf") else None
                 if pdf_link:
@@ -518,7 +577,7 @@ async def process_folder_wise_course_1(session: aiohttp.ClientSession, api: str,
                         all_outputs.append(f"{Title}:{pdf_link}*{key}\n" if key else f"{Title}:{pdf_link}\n")
                     else:
                         all_outputs.append(f"{Title}:{pdf_link}\n")
-                        
+
                 pdf_link2 = appx_decrypt(item.get("pdf_link2", "")) if item.get("pdf_link2", "") and appx_decrypt(item.get("pdf_link2", "")).endswith(".pdf") else None
                 if pdf_link2:
                     if str(item.get("is_pdf2_encrypted")) == "1":
@@ -531,7 +590,7 @@ async def process_folder_wise_course_1(session: aiohttp.ClientSession, api: str,
                 thumbnail = item.get("thumbnail")
                 if thumbnail:
                     all_outputs.append(f"{Title}:{thumbnail}\n")
-                   
+
             elif item.get("material_type") == "VIDEO":
                 direct_video_url = (
                     item.get('video_url') or item.get('videoUrl') or item.get('hls_url')
@@ -544,15 +603,15 @@ async def process_folder_wise_course_1(session: aiohttp.ClientSession, api: str,
                 )
                 if not direct_video_url:
                     direct_video_url = (
-                        appx_decrypt(item.get("pdf_link", "")) if item.get("pdf_link") and not appx_decrypt(item.get("pdf_link", "")).endswith(".pdf") else None
-                        or appx_decrypt(item.get("pdf_link2", "")) if item.get("pdf_link2") and not appx_decrypt(item.get("pdf_link2", "")).endswith(".pdf") else None
-                        or appx_decrypt(item.get("file_link", "")) if item.get("file_link") else None
+                        (appx_decrypt(item.get("pdf_link", "")) if item.get("pdf_link") and not appx_decrypt(item.get("pdf_link", "")).endswith(".pdf") else None)
+                        or (appx_decrypt(item.get("pdf_link2", "")) if item.get("pdf_link2") and not appx_decrypt(item.get("pdf_link2", "")).endswith(".pdf") else None)
+                        or (appx_decrypt(item.get("file_link", "")) if item.get("file_link") else None)
                     )
                 if direct_video_url:
-                    if direct_video_url.startswith("http"):
+                    if str(direct_video_url).startswith("http"):
                         all_outputs.append(f"{Title}:{direct_video_url}\n")
-                    elif '/' in direct_video_url:
-                        constructed = f"{api.rstrip('/')}/{direct_video_url.lstrip('/')}"
+                    elif '/' in str(direct_video_url):
+                        constructed = f"{api.rstrip('/')}/{str(direct_video_url).lstrip('/')}"
                         all_outputs.append(f"{Title}:{constructed}\n")
                 else:
                     tasks.append(fetch_appx_video_id_details_v2(session, api, selected_batch_id, video_id, ytFlag, headers, 1, user_id))
@@ -575,8 +634,7 @@ async def process_appxwp(bot: Client, m: Message, user_id: int):
     try:
         connector = aiohttp.TCPConnector(limit=100)
         async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=60)) as session:
-            
-            # Offer initial authentication choice
+
             auth_prompt = (
                 "**Select Appx Authentication Option:**\n\n"
                 "**1. 🔑 Login with Credentials (Mobile & Password)**\n"
@@ -598,7 +656,7 @@ async def process_appxwp(bot: Client, m: Message, user_id: int):
                 if first_input.count('.') == 2 and len(first_input) > 100:
                     token = first_input
                     extracted_jwt_userid = extract_user_id_from_jwt(token)
-                    
+
                     second_input = await prompt_user(
                         bot, m, editable,
                         f"**Token received! (Detected User ID: `{extracted_jwt_userid}`)\nNow enter App Name or API URL:**",
@@ -611,6 +669,7 @@ async def process_appxwp(bot: Client, m: Message, user_id: int):
             if not api or not selected_app_name:
                 return
 
+            api = sanitize_url(api)
             extracted_jwt_userid = extract_user_id_from_jwt(token) if token else "0"
             formatted_token = f"{token}" if token and not token.startswith("Bearer ") else token
 
@@ -618,27 +677,48 @@ async def process_appxwp(bot: Client, m: Message, user_id: int):
                 "Client-Service": "Appx",
                 "Auth-Key": "appxapi",
                 "source": "website",
+                "User-ID": extracted_jwt_userid,
+                "User-Agent": DEFAULT_USER_AGENT,
             }
             if token:
                 headers['Authorization'] = formatted_token
-                headers['User-ID'] = extracted_jwt_userid
 
-            try: await editable.delete()
-            except: pass
+            try:
+                await editable.delete()
+            except Exception:
+                pass
             editable = await m.reply_text("**Fetching Available Courses... 🔍**")
-            res1 = await fetch_appx_html_to_json(session, f"{api}/get/courselist", headers)
-            res2 = await fetch_appx_html_to_json(session, f"{api}/get/courselistnewv2", headers)
 
-            courses1 = res1.get("data", []) if res1 and res1.get('status') == 200 else []
-            courses2 = res2.get("data", []) if res2 and res2.get('status') == 200 else []
-            courses3 = []
-
+            endpoints = [
+                f"{api}/get/courselist?start=-1",
+                f"{api}/get/courselistnewv2?start=-1",
+            ]
             if token:
-                res3 = await fetch_appx_html_to_json(session, f"{api}/get/mycourse", headers)
-                if res3 and res3.get('status') == 200:
-                    courses3 = res3.get("data", [])
+                endpoints.insert(0, f"{api}/get/mycourse?userid={extracted_jwt_userid}")
+                endpoints.insert(1, f"{api}/get/mycoursev2?userid={extracted_jwt_userid}")
 
-            courses = courses3 + courses1 + courses2
+            raw_courses = []
+            for ep in endpoints:
+                res = await fetch_appx_html_to_json(session, ep, headers)
+                if res and str(res.get('status')) == "200" and isinstance(res.get("data"), list):
+                    raw_courses.extend(res["data"])
+
+            # Fallback without ?start=-1 if nothing returned
+            if not raw_courses:
+                for ep in (f"{api}/get/courselist", f"{api}/get/courselistnewv2"):
+                    res = await fetch_appx_html_to_json(session, ep, headers)
+                    if res and str(res.get('status')) == "200" and isinstance(res.get("data"), list):
+                        raw_courses.extend(res["data"])
+
+            # Deduplicate courses by ID
+            courses = []
+            seen_course_ids = set()
+            for c in raw_courses:
+                cid = str(c.get("id") or c.get("course_id") or "")
+                if cid and cid not in seen_course_ids:
+                    seen_course_ids.add(cid)
+                    courses.append(c)
+
             if not courses:
                 await editable.edit("**Did not find any course! ❌\nCheck if token is expired or if the App API endpoint is valid.**")
                 return
@@ -672,10 +752,10 @@ async def process_appxwp(bot: Client, m: Message, user_id: int):
             if selection_course.isdigit() and 1 <= int(selection_course) <= len(courses):
                 selected_course_index = int(selection_course) - 1
                 course = courses[selected_course_index]
-                selected_batch_id = course['id']
+                selected_batch_id = course.get('id') or course.get('course_id')
                 selected_batch_name = course.get('course_name', 'Batch')
                 folder_wise_course = course.get("folder_wise_course", "")
-                
+
                 clean_batch_name = selected_batch_name.replace('/', '-').replace('|', '-')[:244]
                 clean_file_name = f"{user_id}_{clean_batch_name}"
             else:
@@ -689,17 +769,18 @@ async def process_appxwp(bot: Client, m: Message, user_id: int):
                 "Client-Service": "Appx",
                 "Auth-Key": "appxapi",
                 "source": "website",
+                "User-ID": extracted_jwt_userid,
+                "User-Agent": DEFAULT_USER_AGENT,
             }
             if token:
                 extraction_headers["Authorization"] = formatted_token
-                extraction_headers["User-ID"] = extracted_jwt_userid
 
             all_outputs = []
 
-            if folder_wise_course == 0:
+            if str(folder_wise_course) == "0":
                 await update_status_card(editable, f"Extracting: {selected_batch_name}", 20, 100, start_time, "Extracting live/subject course items...")
                 all_outputs = await process_folder_wise_course_0(session, api, selected_batch_id, extraction_headers, user_id)
-            elif folder_wise_course == 1:
+            elif str(folder_wise_course) == "1":
                 await update_status_card(editable, f"Extracting: {selected_batch_name}", 20, 100, start_time, "Extracting folder-wise structure...")
                 all_outputs = await process_folder_wise_course_1(session, api, selected_batch_id, extraction_headers, user_id)
             else:
@@ -764,8 +845,8 @@ def register_appxwp_handlers(bot: Client):
     async def appxwp_callback(client: Client, callback_query):
         user_id = callback_query.from_user.id
         await callback_query.answer()
-      #  if not is_authorized(user_id):
-     #       await client.send_message(callback_query.message.chat.id, "**You Are Not Subscribed To This Bot.\nContact Owner.**")
-     #       return
-            
+        # if not is_authorized(user_id):
+        #     await client.send_message(callback_query.message.chat.id, "**You Are Not Subscribed To This Bot.\nContact Owner.**")
+        #     return
+
         asyncio.create_task(process_appxwp(client, callback_query.message, user_id))
