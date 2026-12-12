@@ -1,17 +1,24 @@
+import asyncio
 import logging
 import os
 import threading
+
+# Ensure an event loop exists on Python 3.14+ before Kurigram/Pyrogram initializes
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
-from patchpyro import listen
 
 from config import api_id, api_hash, bot_token
+from helpers import setup_listener
 from one import register_pwwp_handlers
 from two import register_cpwp_handlers
 from three import register_appxwp_handlers
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
-listen.thank()
 
 
 # --- WEB HEALTH CHECK SERVER ---
@@ -36,6 +43,7 @@ threading.Thread(target=run_web, daemon=True).start()
 
 # --- BOT CLIENT INITIALIZATION ---
 bot = Client("techvjbot", api_id=api_id, api_hash=api_hash, bot_token=bot_token)
+setup_listener(bot)
 
 
 # --- COMMAND HANDLERS ---
