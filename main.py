@@ -3,7 +3,7 @@ import os
 import threading
 from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup, Message
-from pyromod import listen
+from patchpyro import listen
 
 from config import api_id, api_hash, bot_token
 from one import register_pwwp_handlers
@@ -11,6 +11,7 @@ from two import register_cpwp_handlers
 from three import register_appxwp_handlers
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
+listen.thank()
 
 
 # --- WEB HEALTH CHECK SERVER ---
