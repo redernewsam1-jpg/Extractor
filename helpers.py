@@ -2,21 +2,53 @@ import asyncio
 import logging
 import re
 from base64 import b64decode
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
-from pyrogram import Client, filters
+from pyrogram import Client
+from pyrogram.handlers import MessageHandler
 from pyrogram.types import Message
 
 from config import auth_users
 
+_ACTIVE_LISTENERS: Dict[Tuple[int, int], asyncio.Future] = {}
+
+
 def is_authorized(user_id: int) -> bool:
     return bool(auth_users and user_id in auth_users)
 
+
+async def _handle_listener_message(client: Client, message: Message):
+    if not message.from_user or not message.chat:
+        return
+    key = (message.chat.id, message.from_user.id)
+    fut = _ACTIVE_LISTENERS.get(key)
+    if fut and not fut.done():
+        fut.set_result(message)
+        message.stop_propagation()
+
+
+def setup_listener(bot: Client):
+    if not getattr(bot, "_native_listener_ready", False):
+        bot.add_handler(MessageHandler(_handle_listener_message), group=-1)
+        setattr(bot, "_native_listener_ready", True)
+
+
 async def ask_user(bot: Client, m: Message, editable: Message, text: str, user_id: int, timeout: int = 120) -> Optional[str]:
+    setup_listener(bot)
     await editable.edit(text)
+    key = (m.chat.id, user_id)
+
+    old_fut = _ACTIVE_LISTENERS.get(key)
+    if old_fut and not old_fut.done():
+        old_fut.cancel()
+
+    loop = asyncio.get_running_loop()
+    fut: asyncio.Future = loop.create_future()
+    _ACTIVE_LISTENERS[key] = fut
+
     try:
-        msg = await bot.listen(chat_id=m.chat.id, filters=filters.user(user_id), timeout=timeout)
+        msg: Message = await asyncio.wait_for(fut, timeout=timeout)
         val = (msg.text or "").strip()
         try:
             await msg.delete(True)
@@ -26,10 +58,16 @@ async def ask_user(bot: Client, m: Message, editable: Message, text: str, user_i
     except asyncio.TimeoutError:
         await editable.edit("**Timeout! You took too long to respond.**")
         return None
+    except asyncio.CancelledError:
+        return None
     except Exception as e:
         logging.exception("Error during input listener:")
         await editable.edit(f"**Error:** `{e}`")
         return None
+    finally:
+        if _ACTIVE_LISTENERS.get(key) is fut:
+            _ACTIVE_LISTENERS.pop(key, None)
+
 
 def extract_url_from_video_details(item: Dict) -> str:
     v_details = item.get("videoDetails") or {}
@@ -47,6 +85,7 @@ def extract_url_from_video_details(item: Dict) -> str:
         match_any = re.search(r'https?://[^"\'\s<>]+', url)
         return match_any.group(0) if match_any else url
     return url
+
 
 def appx_decrypt(enc: str) -> str:
     if not enc:
