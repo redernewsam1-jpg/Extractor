@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import re
 from base64 import b64decode
@@ -6,7 +7,6 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import unpad
 from pyrogram import Client, filters
 from pyrogram.types import Message
-from pyromod.exceptions import ListenerTimeout
 
 from config import auth_users
 
@@ -23,7 +23,7 @@ async def ask_user(bot: Client, m: Message, editable: Message, text: str, user_i
         except Exception:
             pass
         return val
-    except ListenerTimeout:
+    except asyncio.TimeoutError:
         await editable.edit("**Timeout! You took too long to respond.**")
         return None
     except Exception as e:
@@ -61,4 +61,3 @@ def appx_decrypt(enc: str) -> str:
         return unpad(cipher.decrypt(enc_bytes), AES.block_size).decode("utf-8")
     except Exception:
         return ""
-      
